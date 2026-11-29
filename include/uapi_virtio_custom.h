@@ -11,8 +11,12 @@
 
 #ifdef __KERNEL__
 #include <linux/types.h>
+#include <linux/ioctl.h>
 #else
 #include <stdint.h>
+#ifdef __linux__
+#include <sys/ioctl.h>
+#endif
 #endif
 
 /*
@@ -69,5 +73,27 @@ struct virtio_custom_config {
 	uint64_t dma_transfers;
 	uint64_t dma_bytes;
 } __attribute__((packed));
+
+/*
+ * User-space Zero-Copy DMA Request (passed via ioctl on /dev/virtio_custom)
+ *
+ * src_offset and dst_offset are byte offsets within the mmap'd coherent DMA
+ * buffer associated with the open file descriptor.
+ */
+struct virtio_custom_dma_req {
+	uint32_t opcode;      /* VIRTIO_CUSTOM_DMA_* */
+	uint32_t len;         /* Transfer length in bytes */
+	uint64_t src_offset;  /* Byte offset in mmap'd DMA buffer */
+	uint64_t dst_offset;  /* Byte offset in mmap'd DMA buffer */
+	uint32_t pattern;     /* 8-bit fill pattern (VIRTIO_CUSTOM_DMA_FILL) */
+	uint32_t status;      /* Output: VIRTIO_CUSTOM_STATUS_* */
+	uint32_t transferred; /* Output: actual bytes transferred */
+	uint32_t reserved;    /* Padding for 64-bit alignment */
+};
+
+#ifdef _IOWR
+#define VIRTIO_CUSTOM_IOC_MAGIC 'V'
+#define VIRTIO_CUSTOM_IOC_DMA   _IOWR(VIRTIO_CUSTOM_IOC_MAGIC, 1, struct virtio_custom_dma_req)
+#endif
 
 #endif /* _UAPI_VIRTIO_CUSTOM_H */

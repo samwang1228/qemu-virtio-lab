@@ -10,6 +10,10 @@
 
 #include "virtio_custom.h"
 
+/*
+ * Sysfs read callback for /sys/bus/virtio/devices/virtioX/dma_test.
+ * Reading this file (e.g. via `cat`) triggers an on-demand kernel DMA self-test.
+ */
 static ssize_t dma_test_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct virtio_device *vdev = dev_to_virtio(dev);
@@ -18,8 +22,16 @@ static ssize_t dma_test_show(struct device *dev, struct device_attribute *attr, 
 
 	return sysfs_emit(buf, "DMA self-test status: %d (0 = success)\n", ret);
 }
+/* Declares read-only sysfs attribute `dev_attr_dma_test` wired to dma_test_show(). */
 static DEVICE_ATTR_RO(dma_test);
 
+/*
+ * Sysfs read callback for /sys/bus/virtio/devices/virtioX/dma_stats.
+ *
+ * virtio_cread64() issues MMIO reads against the PCI Device Config Space BAR
+ * (VIRTIO_PCI_CAP_DEVICE_CFG), trapping into QEMU's virtio_custom_get_config()
+ * to fetch live hardware transfer counters without touching the Virtqueue.
+ */
 static ssize_t dma_stats_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct virtio_device *vdev = dev_to_virtio(dev);

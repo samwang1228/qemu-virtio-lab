@@ -14,6 +14,7 @@
 #include <linux/device.h>
 #include <linux/kref.h>
 #include <linux/dma-mapping.h>
+#include <linux/miscdevice.h>
 
 #include <uapi_virtio_custom.h>
 
@@ -36,6 +37,7 @@ struct virtio_custom {
 	struct virtio_device *vdev;
 	struct virtqueue *vq;
 	spinlock_t lock;
+	struct miscdevice miscdev;
 };
 
 /*
@@ -60,5 +62,11 @@ int virtio_custom_run_self_test(struct virtio_custom *custom);
  */
 int virtio_custom_sysfs_init(struct virtio_custom *custom);
 void virtio_custom_sysfs_cleanup(struct virtio_custom *custom);
+
+/*
+ * Character Device Interface Subsystem (virtio_custom_chrdev.c)
+ */
+int virtio_custom_chrdev_init(struct virtio_custom *custom);
+void virtio_custom_chrdev_cleanup(struct virtio_custom *custom);
 
 #endif /* _VIRTIO_CUSTOM_H */

@@ -30,6 +30,13 @@ static int virtio_custom_probe(struct virtio_device *vdev)
 	virtio_device_ready(vdev);
 	dev_info(&vdev->dev, "custom virtio DMA device attached (id=%d)\n", vdev->id.device);
 
+	/* Register /dev/virtio_custom character device */
+	ret = virtio_custom_chrdev_init(custom);
+	if (ret) {
+		virtio_custom_dma_cleanup(custom);
+		return ret;
+	}
+
 	/* Initialize Sysfs interface */
 	virtio_custom_sysfs_init(custom);
 
@@ -44,6 +51,7 @@ static void virtio_custom_remove(struct virtio_device *vdev)
 	struct virtio_custom *custom = vdev->priv;
 
 	virtio_custom_sysfs_cleanup(custom);
+	virtio_custom_chrdev_cleanup(custom);
 	virtio_custom_dma_cleanup(custom);
 
 	dev_info(&vdev->dev, "custom virtio device removed\n");

@@ -15,12 +15,13 @@ if ! docker info >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "Building virtio_custom.ko in Docker container..."
+echo "Building virtio_custom.ko and dma_stress_test in Docker container..."
 docker run --rm --platform linux/arm64 \
   --entrypoint /bin/sh \
   -v "$ROOT:/repo" \
   -v "$BUILD_VOLUME:/repo/build" \
   "$IMAGE" \
-  -c 'cd /repo/guest-driver && make KDIR=/repo/build/linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-'
+  -c 'cd /repo/guest-driver && make KDIR=/repo/build/linux ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- && aarch64-linux-gnu-gcc -O2 -Wall -Wextra -Werror -pthread -static -I/repo/include /repo/userspace/dma_stress_test.c -o /repo/guest-driver/dma_stress_test'
 
 echo "Driver module built: $ROOT/guest-driver/virtio_custom.ko"
+echo "User-space test built: $ROOT/guest-driver/dma_stress_test"

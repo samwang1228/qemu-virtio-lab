@@ -11,6 +11,11 @@
 
 #include "virtio_custom.h"
 
+/*
+ * Dedicated slab cache for per-request contexts.
+ * SLAB_HWCACHE_ALIGN aligns objects to hardware cachelines, avoiding false
+ * sharing between concurrent DMA requests on different CPU cores.
+ */
 static struct kmem_cache *virtio_custom_req_cache;
 
 int virtio_custom_dma_slab_init(void)
@@ -31,6 +36,7 @@ void virtio_custom_dma_slab_exit(void)
 	kmem_cache_destroy(virtio_custom_req_cache);
 }
 
+/* Invoked automatically when the last kref (caller + device) is released. */
 static void virtio_custom_req_release(struct kref *ref)
 {
 	struct virtio_custom_req *req = container_of(ref, struct virtio_custom_req, ref);
@@ -38,6 +44,14 @@ static void virtio_custom_req_release(struct kref *ref)
 	kmem_cache_free(virtio_custom_req_cache, req);
 }
 
+/*
+ * Virtqueue completion handler (runs in hard IRQ / MSI-X interrupt context).
+ *
+ * Drains all completed descriptors from the Used Ring, wakes each waiting
+ * caller via its per-request completion, and drops the device's kref.
+ * Must use spin_lock_irqsave because virtqueue_get_buf() shares ring metadata
+ * with virtqueue_add_sgs() running in process context.
+ */
 static void virtio_custom_vq_callback(struct virtqueue *vq)
 {
 	struct virtio_custom *custom = vq->vdev->priv;
@@ -94,6 +108,11 @@ int virtio_custom_do_dma(struct virtio_custom *custom,
 	bool notify;
 	int ret;
 
+	/*
+	 * Allocate a per-request context so multiple threads can have
+	 * independent DMA requests in flight simultaneously.
+	 * kref starts at 1 (caller ownership).
+	 */
 	req = kmem_cache_zalloc(virtio_custom_req_cache, GFP_KERNEL);
 	if (!req)
 		return -ENOMEM;
@@ -107,27 +126,42 @@ int virtio_custom_do_dma(struct virtio_custom *custom,
 	req->cmd.dst_addr = (uint64_t)dst_dma;
 	req->cmd.pattern = pattern;
 
+	/*
+	 * Build a 2-element scatter-gather chain:
+	 *   sgs[0] (out-buffer): DMA command descriptor read by QEMU.
+	 *   sgs[1] (in-buffer):  DMA response descriptor written by QEMU.
+	 */
 	sg_init_one(&out_sg, &req->cmd, sizeof(req->cmd));
 	sg_init_one(&in_sg, &req->resp, sizeof(req->resp));
 	sgs[0] = &out_sg;
 	sgs[1] = &in_sg;
 
+	/*
+	 * Acquire IRQ-safe spinlock because Virtqueues are not thread-safe and
+	 * can be accessed concurrently by both other callers and the IRQ handler.
+	 */
 	spin_lock_irqsave(&custom->lock, flags);
-	/* Take second reference for the Virtqueue / device ownership */
+	/* Take a second reference for the Virtqueue / device ownership. */
 	kref_get(&req->ref);
 	ret = virtqueue_add_sgs(custom->vq, sgs, 1, 1, req, GFP_ATOMIC);
 	if (ret) {
+		/* Drop device reference, unlock, then drop caller reference outside the lock. */
 		kref_put(&req->ref, virtio_custom_req_release);
 		spin_unlock_irqrestore(&custom->lock, flags);
 		kref_put(&req->ref, virtio_custom_req_release);
 		return ret;
 	}
+	/*
+	 * Split kick into prepare (under lock) and notify (outside lock) so the
+	 * slow MMIO doorbell write (VM-Exit) does not hold IRQs disabled.
+	 */
 	notify = virtqueue_kick_prepare(custom->vq);
 	spin_unlock_irqrestore(&custom->lock, flags);
 
 	if (notify)
 		virtqueue_notify(custom->vq);
 
+	/* Sleep until QEMU raises MSI-X and virtio_custom_vq_callback() calls complete(). */
 	if (!wait_for_completion_timeout(&req->done, msecs_to_jiffies(1000))) {
 		dev_err(&custom->vdev->dev, "DMA transfer timed out!\n");
 		/*

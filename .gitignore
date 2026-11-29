@@ -16,6 +16,7 @@
 Module.symvers
 modules.order
 .tmp_versions/
+guest-driver/dma_stress_test
 
 # Disk images and logs created during experiments
 *.img

@@ -69,3 +69,7 @@ The custom QEMU device is not added to the boot command by default. After applyi
 ```sh
 CUSTOM_DEVICE=1 ./scripts/run.sh
 ```
+
+## License
+
+This project is licensed under the GNU General Public License v2.0 — see [LICENSE](LICENSE) for details.

@@ -112,10 +112,10 @@ The custom device keeps the Virtio PCI transport and replaces the device model:
 - **Linux Driver Architecture**:
   - `virtio_custom_main.c`: Bus driver registration, PCI/Virtio probe and remove lifecycle.
   - `virtio_custom_dma.c`: DMA virtqueue submission, completion notification, and hardware self-test.
-  - `virtio_custom_chrdev.c`: Zero-copy character device (`/dev/virtio_custom`) with `mmap()` (`dma_alloc_coherent` + `dma_mmap_coherent`) and `unlocked_ioctl` (`VIRTIO_CUSTOM_IOC_DMA`).
+  - `virtio_custom_chrdev.c`: Zero-copy character device (`/dev/virtio_custom`) with `mmap()` (`dma_alloc_coherent` + `dma_mmap_coherent`), zero-copy `unlocked_ioctl` (`VIRTIO_CUSTOM_IOC_DMA`), and a copy-based baseline ioctl (`VIRTIO_CUSTOM_IOC_DMA_COPY`) using `copy_from_user()` / `copy_to_user()` for A/B benchmarking.
   - `virtio_custom_sysfs.c`: Sysfs debugging interface (`/sys/bus/virtio/devices/virtio*/dma_test`, `dma_stats`).
   - `virtio_custom.h`: Driver private struct and internal subsystem function prototypes.
-  - `userspace/dma_stress_test.c`: Multi-threaded (`pthread`) user-space zero-copy DMA stress test and throughput benchmark.
+  - `userspace/dma_stress_test.c`: Multi-threaded (`pthread`) user-space zero-copy DMA stress test and Zero-Copy vs. Copy-Based A/B benchmark (`-B`).
 - **DMA Engine Capabilities**:
   - Implements an asynchronous hardware DMA engine capable of reading from and writing to Guest Physical / DMA Addresses (`dma_addr_t` / GPA).
   - Supports `VIRTIO_CUSTOM_DMA_COPY` (bulk physical memory memcpy), `VIRTIO_CUSTOM_DMA_FILL` (pattern fill), and `VIRTIO_CUSTOM_DMA_INVERT` (bitwise hardware transform).
@@ -149,8 +149,9 @@ The custom device keeps the Virtio PCI transport and replaces the device model:
    cat /sys/bus/virtio/devices/virtio*/dma_test
    cat /sys/bus/virtio/devices/virtio*/dma_stats
    ```
-   Or run the multi-threaded user-space zero-copy DMA stress test (`/dev/virtio_custom`):
+   Or run the Zero-Copy vs. Copy-Based A/B benchmark and multi-threaded stress test (`/dev/virtio_custom`):
    ```sh
-   /mnt/dma_stress_test -t 8 -i 100 -s 4096      # per-thread FD + mmap
-   /mnt/dma_stress_test -t 16 -i 100 -s 4096 -S  # shared FD + mmap
+   /mnt/dma_stress_test -B                      # mmap zero-copy vs copy_from/to_user
+   /mnt/dma_stress_test -t 8 -i 100 -s 4096     # per-thread FD + mmap
+   /mnt/dma_stress_test -t 16 -i 100 -s 4096 -S # shared FD + mmap
    ```

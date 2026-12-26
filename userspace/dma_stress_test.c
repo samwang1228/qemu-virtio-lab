@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -215,14 +216,310 @@ static void *worker_fn(void *arg)
 	return NULL;
 }
 
+struct bench_stats {
+	double throughput_mib_s;
+	double p50_us;
+	double p99_us;
+	double cpu_ms;
+	double wall_ms;
+	double cpu_pct;
+};
+
+static int cmp_double(const void *a, const void *b)
+{
+	double da = *(const double *)a;
+	double db = *(const double *)b;
+
+	return (da > db) - (da < db);
+}
+
+static double ts_diff_us(const struct timespec *start, const struct timespec *end)
+{
+	return (double)(end->tv_sec - start->tv_sec) * 1e6 +
+	       (double)(end->tv_nsec - start->tv_nsec) / 1e3;
+}
+
+static double tv_diff_ms(const struct timeval *start, const struct timeval *end)
+{
+	return (double)(end->tv_sec - start->tv_sec) * 1e3 +
+	       (double)(end->tv_usec - start->tv_usec) / 1e3;
+}
+
+static int bench_zero_copy(uint32_t len, int iters, struct bench_stats *out)
+{
+	const int warmup = 5;
+	long page_size = sysconf(_SC_PAGESIZE);
+	size_t map_size = align_up((size_t)len * 2, (size_t)page_size);
+	int fd = open(DEV_PATH, O_RDWR);
+	if (fd < 0) {
+		perror("open(" DEV_PATH ")");
+		return -1;
+	}
+
+	uint8_t *base = mmap(NULL, map_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (base == MAP_FAILED) {
+		perror("mmap(bench)");
+		close(fd);
+		return -1;
+	}
+
+	double *lat_us = calloc((size_t)iters, sizeof(*lat_us));
+	if (!lat_us) {
+		perror("calloc(lat_us)");
+		munmap(base, map_size);
+		close(fd);
+		return -1;
+	}
+
+	uint8_t *src = base;
+	uint8_t *dst = base + len;
+	for (uint32_t k = 0; k < len; k++)
+		src[k] = (uint8_t)((k * 37u + 0xA5u) & 0xFFu);
+	memset(dst, 0, len);
+
+	struct virtio_custom_dma_req req;
+	for (int i = 0; i < warmup; i++) {
+		memset(&req, 0, sizeof(req));
+		req.opcode = VIRTIO_CUSTOM_DMA_COPY;
+		req.len = len;
+		req.src_offset = 0;
+		req.dst_offset = len;
+		if (ioctl(fd, VIRTIO_CUSTOM_IOC_DMA, &req) != 0 ||
+		    req.status != VIRTIO_CUSTOM_STATUS_OK ||
+		    req.transferred != len) {
+			fprintf(stderr, "[Bench ZC] warmup failed (errno=%d status=%u)\n",
+				errno, req.status);
+			free(lat_us);
+			munmap(base, map_size);
+			close(fd);
+			return -1;
+		}
+	}
+
+	struct rusage ru_start, ru_end;
+	struct timespec wall_start, wall_end;
+	getrusage(RUSAGE_SELF, &ru_start);
+	clock_gettime(CLOCK_MONOTONIC, &wall_start);
+
+	for (int i = 0; i < iters; i++) {
+		struct timespec t0, t1;
+		memset(&req, 0, sizeof(req));
+		req.opcode = VIRTIO_CUSTOM_DMA_COPY;
+		req.len = len;
+		req.src_offset = 0;
+		req.dst_offset = len;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if (ioctl(fd, VIRTIO_CUSTOM_IOC_DMA, &req) != 0 ||
+		    req.status != VIRTIO_CUSTOM_STATUS_OK ||
+		    req.transferred != len) {
+			fprintf(stderr, "[Bench ZC] iter %d failed (errno=%d status=%u)\n",
+				i, errno, req.status);
+			free(lat_us);
+			munmap(base, map_size);
+			close(fd);
+			return -1;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		lat_us[i] = ts_diff_us(&t0, &t1);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &wall_end);
+	getrusage(RUSAGE_SELF, &ru_end);
+
+	if (memcmp(src, dst, len) != 0) {
+		fprintf(stderr, "[Bench ZC] data mismatch for len=%u\n", len);
+		free(lat_us);
+		munmap(base, map_size);
+		close(fd);
+		return -1;
+	}
+
+	qsort(lat_us, (size_t)iters, sizeof(*lat_us), cmp_double);
+	double wall_ms = ts_diff_us(&wall_start, &wall_end) / 1e3;
+	double cpu_ms = tv_diff_ms(&ru_start.ru_utime, &ru_end.ru_utime) +
+			tv_diff_ms(&ru_start.ru_stime, &ru_end.ru_stime);
+	double mib = ((double)len * (double)iters) / (1024.0 * 1024.0);
+
+	out->throughput_mib_s = wall_ms > 0.0 ? mib / (wall_ms / 1e3) : 0.0;
+	out->p50_us = lat_us[((size_t)iters - 1) * 50 / 100];
+	out->p99_us = lat_us[((size_t)iters - 1) * 99 / 100];
+	out->cpu_ms = cpu_ms;
+	out->wall_ms = wall_ms;
+	out->cpu_pct = wall_ms > 0.0 ? (cpu_ms / wall_ms) * 100.0 : 0.0;
+
+	free(lat_us);
+	munmap(base, map_size);
+	close(fd);
+	return 0;
+}
+
+static int bench_copy_based(uint32_t len, int iters, struct bench_stats *out)
+{
+	const int warmup = 5;
+	int fd = open(DEV_PATH, O_RDWR);
+	if (fd < 0) {
+		perror("open(" DEV_PATH ")");
+		return -1;
+	}
+
+	uint8_t *src = malloc(len);
+	uint8_t *dst = malloc(len);
+	double *lat_us = calloc((size_t)iters, sizeof(*lat_us));
+	if (!src || !dst || !lat_us) {
+		perror("malloc(bench copy)");
+		free(src);
+		free(dst);
+		free(lat_us);
+		close(fd);
+		return -1;
+	}
+
+	for (uint32_t k = 0; k < len; k++)
+		src[k] = (uint8_t)((k * 37u + 0xA5u) & 0xFFu);
+	memset(dst, 0, len);
+
+	struct virtio_custom_dma_copy_req req;
+	for (int i = 0; i < warmup; i++) {
+		memset(&req, 0, sizeof(req));
+		req.opcode = VIRTIO_CUSTOM_DMA_COPY;
+		req.len = len;
+		req.src_uptr = (uint64_t)(uintptr_t)src;
+		req.dst_uptr = (uint64_t)(uintptr_t)dst;
+		if (ioctl(fd, VIRTIO_CUSTOM_IOC_DMA_COPY, &req) != 0 ||
+		    req.status != VIRTIO_CUSTOM_STATUS_OK ||
+		    req.transferred != len) {
+			fprintf(stderr, "[Bench Copy] warmup failed (errno=%d status=%u)\n",
+				errno, req.status);
+			free(src);
+			free(dst);
+			free(lat_us);
+			close(fd);
+			return -1;
+		}
+	}
+
+	struct rusage ru_start, ru_end;
+	struct timespec wall_start, wall_end;
+	getrusage(RUSAGE_SELF, &ru_start);
+	clock_gettime(CLOCK_MONOTONIC, &wall_start);
+
+	for (int i = 0; i < iters; i++) {
+		struct timespec t0, t1;
+		memset(&req, 0, sizeof(req));
+		req.opcode = VIRTIO_CUSTOM_DMA_COPY;
+		req.len = len;
+		req.src_uptr = (uint64_t)(uintptr_t)src;
+		req.dst_uptr = (uint64_t)(uintptr_t)dst;
+
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		if (ioctl(fd, VIRTIO_CUSTOM_IOC_DMA_COPY, &req) != 0 ||
+		    req.status != VIRTIO_CUSTOM_STATUS_OK ||
+		    req.transferred != len) {
+			fprintf(stderr, "[Bench Copy] iter %d failed (errno=%d status=%u)\n",
+				i, errno, req.status);
+			free(src);
+			free(dst);
+			free(lat_us);
+			close(fd);
+			return -1;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		lat_us[i] = ts_diff_us(&t0, &t1);
+	}
+
+	clock_gettime(CLOCK_MONOTONIC, &wall_end);
+	getrusage(RUSAGE_SELF, &ru_end);
+
+	if (memcmp(src, dst, len) != 0) {
+		fprintf(stderr, "[Bench Copy] data mismatch for len=%u\n", len);
+		free(src);
+		free(dst);
+		free(lat_us);
+		close(fd);
+		return -1;
+	}
+
+	qsort(lat_us, (size_t)iters, sizeof(*lat_us), cmp_double);
+	double wall_ms = ts_diff_us(&wall_start, &wall_end) / 1e3;
+	double cpu_ms = tv_diff_ms(&ru_start.ru_utime, &ru_end.ru_utime) +
+			tv_diff_ms(&ru_start.ru_stime, &ru_end.ru_stime);
+	double mib = ((double)len * (double)iters) / (1024.0 * 1024.0);
+
+	out->throughput_mib_s = wall_ms > 0.0 ? mib / (wall_ms / 1e3) : 0.0;
+	out->p50_us = lat_us[((size_t)iters - 1) * 50 / 100];
+	out->p99_us = lat_us[((size_t)iters - 1) * 99 / 100];
+	out->cpu_ms = cpu_ms;
+	out->wall_ms = wall_ms;
+	out->cpu_pct = wall_ms > 0.0 ? (cpu_ms / wall_ms) * 100.0 : 0.0;
+
+	free(src);
+	free(dst);
+	free(lat_us);
+	close(fd);
+	return 0;
+}
+
+static int run_ab_benchmark(int user_iters, uint32_t user_size)
+{
+	static const uint32_t default_sizes[] = { 4096, 65536, 262144, 1048576 };
+	uint32_t single_size[1];
+	const uint32_t *sizes = default_sizes;
+	size_t num_sizes = sizeof(default_sizes) / sizeof(default_sizes[0]);
+
+	if (user_size > 0) {
+		single_size[0] = user_size;
+		sizes = single_size;
+		num_sizes = 1;
+	}
+
+	printf("[Bench] A/B DMA COPY: Zero-Copy (mmap + IOC_DMA) vs. Copy-Based (copy_from/to_user + IOC_DMA_COPY)\n");
+	printf("%-10s %-6s | %-10s %-10s %-10s %-9s | %-10s %-10s %-10s %-9s | %-7s\n",
+	       "Payload", "Iters",
+	       "ZC MiB/s", "ZC p50us", "ZC p99us", "ZC CPUms",
+	       "CP MiB/s", "CP p50us", "CP p99us", "CP CPUms",
+	       "Speedup");
+	printf("------------------+-------------------------------------------+-------------------------------------------+--------\n");
+
+	for (size_t i = 0; i < num_sizes; i++) {
+		uint32_t len = sizes[i];
+		int iters = user_iters;
+		if (iters <= 0) {
+			if (len <= 65536)
+				iters = 200;
+			else if (len <= 262144)
+				iters = 100;
+			else
+				iters = 50;
+		}
+
+		struct bench_stats zc = { 0 }, cp = { 0 };
+		if (bench_zero_copy(len, iters, &zc) != 0)
+			return -1;
+		if (bench_copy_based(len, iters, &cp) != 0)
+			return -1;
+
+		double speedup = cp.throughput_mib_s > 0.0 ?
+				 zc.throughput_mib_s / cp.throughput_mib_s : 0.0;
+		printf("%-10u %-6d | %10.2f %10.1f %10.1f %9.1f | %10.2f %10.1f %10.1f %9.1f | %6.2fx\n",
+		       len, iters,
+		       zc.throughput_mib_s, zc.p50_us, zc.p99_us, zc.cpu_ms,
+		       cp.throughput_mib_s, cp.p50_us, cp.p99_us, cp.cpu_ms,
+		       speedup);
+	}
+
+	return 0;
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [-t threads] [-i iters] [-s size_bytes] [-S]\n"
+		"Usage: %s [-t threads] [-i iters] [-s size_bytes] [-S] [-B]\n"
 		"  -t  Number of concurrent threads (default: 8)\n"
-		"  -i  Iterations per thread (default: 100)\n"
-		"  -s  DMA transfer size in bytes (default: 4096)\n"
-		"  -S  Share a single FD and mmap buffer across all threads\n",
+		"  -i  Iterations per thread (default: 100; auto per size in -B mode)\n"
+		"  -s  DMA transfer size in bytes (default: 4096; sweep in -B mode if omitted)\n"
+		"  -S  Share a single FD and mmap buffer across all threads\n"
+		"  -B  Run Zero-Copy (mmap) vs. Copy-Based (copy_from/to_user) A/B benchmark\n",
 		prog);
 }
 
@@ -230,28 +527,44 @@ int main(int argc, char **argv)
 {
 	int num_threads = 8;
 	int iters = 100;
+	int bench_iters = 0;
 	uint32_t len = 4096;
+	uint32_t bench_len = 0;
 	bool shared_fd = false;
+	bool bench_mode = false;
 	int opt;
 
-	while ((opt = getopt(argc, argv, "t:i:s:Sh")) != -1) {
+	while ((opt = getopt(argc, argv, "t:i:s:SBh")) != -1) {
 		switch (opt) {
 		case 't':
 			num_threads = atoi(optarg);
 			break;
 		case 'i':
 			iters = atoi(optarg);
+			bench_iters = iters;
 			break;
 		case 's':
 			len = (uint32_t)strtoul(optarg, NULL, 0);
+			bench_len = len;
 			break;
 		case 'S':
 			shared_fd = true;
+			break;
+		case 'B':
+			bench_mode = true;
 			break;
 		default:
 			usage(argv[0]);
 			return 1;
 		}
+	}
+
+	if (bench_mode) {
+		if (bench_iters < 0) {
+			usage(argv[0]);
+			return 1;
+		}
+		return run_ab_benchmark(bench_iters, bench_len) == 0 ? 0 : 1;
 	}
 
 	if (num_threads <= 0 || iters <= 0 || len == 0) {

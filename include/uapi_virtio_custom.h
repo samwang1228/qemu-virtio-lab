@@ -91,9 +91,27 @@ struct virtio_custom_dma_req {
 	uint32_t reserved;    /* Padding for 64-bit alignment */
 };
 
+/*
+ * Traditional copy-based DMA Request (passed via VIRTIO_CUSTOM_IOC_DMA_COPY)
+ *
+ * Used to benchmark Zero-Copy mmap() against copy_from_user() / copy_to_user()
+ * over the same Virtqueue DMA engine and hardware path.
+ */
+struct virtio_custom_dma_copy_req {
+	uint32_t opcode;      /* VIRTIO_CUSTOM_DMA_* */
+	uint32_t len;         /* Transfer length in bytes */
+	uint64_t src_uptr;    /* User-space source buffer pointer */
+	uint64_t dst_uptr;    /* User-space destination buffer pointer */
+	uint32_t pattern;     /* 8-bit fill pattern (VIRTIO_CUSTOM_DMA_FILL) */
+	uint32_t status;      /* Output: VIRTIO_CUSTOM_STATUS_* */
+	uint32_t transferred; /* Output: actual bytes transferred */
+	uint32_t reserved;    /* Padding for 64-bit alignment */
+};
+
 #ifdef _IOWR
-#define VIRTIO_CUSTOM_IOC_MAGIC 'V'
-#define VIRTIO_CUSTOM_IOC_DMA   _IOWR(VIRTIO_CUSTOM_IOC_MAGIC, 1, struct virtio_custom_dma_req)
+#define VIRTIO_CUSTOM_IOC_MAGIC    'V'
+#define VIRTIO_CUSTOM_IOC_DMA      _IOWR(VIRTIO_CUSTOM_IOC_MAGIC, 1, struct virtio_custom_dma_req)
+#define VIRTIO_CUSTOM_IOC_DMA_COPY _IOWR(VIRTIO_CUSTOM_IOC_MAGIC, 2, struct virtio_custom_dma_copy_req)
 #endif
 
 #endif /* _UAPI_VIRTIO_CUSTOM_H */

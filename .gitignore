@@ -1,3 +1,6 @@
+# Agent skills
+.agents/
+
 # Sources and build trees (QEMU on macOS; Linux/Buildroot live in Docker volumes)
 /build/
 # Installed QEMU and guest artifacts (Image, rootfs.ext4)
@@ -19,6 +22,7 @@ modules.order
 guest-driver/dma_stress_test
 
 # Disk images and logs created during experiments
+/logs/
 *.img
 *.qcow2
 *.log
@@ -29,3 +33,6 @@ guest-driver/dma_stress_test
 .idea/
 *.swp
 *~
+
+# recode issues
+/issues/

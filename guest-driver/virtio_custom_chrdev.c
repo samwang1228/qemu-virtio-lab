@@ -32,6 +32,14 @@ struct virtio_custom_file_ctx {
 	void *buf;              /* Kernel virtual address of coherent DMA buffer */
 	dma_addr_t dma_addr;    /* Bus / Guest Physical Address (GPA) for QEMU DMA */
 	size_t buf_size;        /* Mapped buffer length in bytes */
+
+	/* Reusable coherent bounce buffers for VIRTIO_CUSTOM_IOC_DMA_COPY */
+	struct mutex copy_lock;
+	void *copy_src;
+	dma_addr_t copy_src_dma;
+	void *copy_dst;
+	dma_addr_t copy_dst_dma;
+	size_t copy_buf_size;
 };
 
 static int virtio_custom_chrdev_open(struct inode *inode, struct file *filp)
@@ -50,6 +58,7 @@ static int virtio_custom_chrdev_open(struct inode *inode, struct file *filp)
 
 	ctx->custom = custom;
 	mutex_init(&ctx->mmap_lock);
+	mutex_init(&ctx->copy_lock);
 	filp->private_data = ctx;
 
 	return 0;
@@ -59,13 +68,18 @@ static int virtio_custom_chrdev_release(struct inode *inode, struct file *filp)
 {
 	struct virtio_custom_file_ctx *ctx = filp->private_data;
 
-	/* Free the coherent DMA buffer once all VMAs and FD references are gone. */
+	/* Free the coherent DMA buffers once all VMAs and FD references are gone. */
 	if (ctx) {
-		if (ctx->buf) {
-			struct device *dma_dev = ctx->custom->vdev->dev.parent;
+		struct device *dma_dev = ctx->custom->vdev->dev.parent;
 
+		if (ctx->buf)
 			dma_free_coherent(dma_dev, ctx->buf_size, ctx->buf, ctx->dma_addr);
-		}
+		if (ctx->copy_src)
+			dma_free_coherent(dma_dev, ctx->copy_buf_size,
+					  ctx->copy_src, ctx->copy_src_dma);
+		if (ctx->copy_dst)
+			dma_free_coherent(dma_dev, ctx->copy_buf_size,
+					  ctx->copy_dst, ctx->copy_dst_dma);
 		kfree(ctx);
 	}
 
@@ -122,9 +136,120 @@ static int virtio_custom_chrdev_mmap(struct file *filp, struct vm_area_struct *v
 }
 
 /*
- * Handle VIRTIO_CUSTOM_IOC_DMA: validate user-provided byte offsets within the
- * mmap'd DMA buffer, translate them into DMA addresses, and submit the request
- * to the Virtqueue DMA engine.
+ * Grow per-FD coherent bounce buffers used by VIRTIO_CUSTOM_IOC_DMA_COPY.
+ * Caller must hold ctx->copy_lock.
+ */
+static int virtio_custom_ensure_copy_bufs(struct virtio_custom_file_ctx *ctx, size_t len)
+{
+	struct device *dma_dev = ctx->custom->vdev->dev.parent;
+	size_t alloc_size;
+	void *new_src, *new_dst;
+	dma_addr_t new_src_dma, new_dst_dma;
+
+	if (len <= ctx->copy_buf_size)
+		return 0;
+
+	alloc_size = PAGE_ALIGN(len);
+	new_src = dma_alloc_coherent(dma_dev, alloc_size, &new_src_dma, GFP_KERNEL);
+	if (!new_src)
+		return -ENOMEM;
+
+	new_dst = dma_alloc_coherent(dma_dev, alloc_size, &new_dst_dma, GFP_KERNEL);
+	if (!new_dst) {
+		dma_free_coherent(dma_dev, alloc_size, new_src, new_src_dma);
+		return -ENOMEM;
+	}
+
+	if (ctx->copy_src)
+		dma_free_coherent(dma_dev, ctx->copy_buf_size,
+				  ctx->copy_src, ctx->copy_src_dma);
+	if (ctx->copy_dst)
+		dma_free_coherent(dma_dev, ctx->copy_buf_size,
+				  ctx->copy_dst, ctx->copy_dst_dma);
+
+	ctx->copy_src = new_src;
+	ctx->copy_src_dma = new_src_dma;
+	ctx->copy_dst = new_dst;
+	ctx->copy_dst_dma = new_dst_dma;
+	ctx->copy_buf_size = alloc_size;
+
+	return 0;
+}
+
+/*
+ * Handle VIRTIO_CUSTOM_IOC_DMA_COPY: traditional copy_from_user() / DMA /
+ * copy_to_user() path reusing per-FD coherent bounce buffers so benchmarks
+ * isolate user-kernel copy overhead rather than allocation latency.
+ */
+static long virtio_custom_chrdev_ioctl_copy(struct virtio_custom_file_ctx *ctx,
+					    unsigned long arg)
+{
+	struct virtio_custom_dma_copy_req req;
+	struct virtio_custom_dma_resp resp = { 0 };
+	int ret;
+
+	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+		return -EFAULT;
+
+	if (req.len == 0 || req.len > VIRTIO_CUSTOM_MAX_MMAP_SIZE)
+		return -EINVAL;
+
+	switch (req.opcode) {
+	case VIRTIO_CUSTOM_DMA_COPY:
+	case VIRTIO_CUSTOM_DMA_INVERT:
+		if (req.src_uptr == 0 || req.dst_uptr == 0)
+			return -EINVAL;
+		break;
+	case VIRTIO_CUSTOM_DMA_FILL:
+		if (req.dst_uptr == 0)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&ctx->copy_lock);
+	ret = virtio_custom_ensure_copy_bufs(ctx, req.len);
+	if (ret) {
+		mutex_unlock(&ctx->copy_lock);
+		return ret;
+	}
+
+	if (req.opcode == VIRTIO_CUSTOM_DMA_COPY ||
+	    req.opcode == VIRTIO_CUSTOM_DMA_INVERT) {
+		if (copy_from_user(ctx->copy_src,
+				   (const void __user *)(uintptr_t)req.src_uptr,
+				   req.len)) {
+			mutex_unlock(&ctx->copy_lock);
+			return -EFAULT;
+		}
+		ret = virtio_custom_do_dma(ctx->custom, req.opcode,
+					   ctx->copy_src_dma, ctx->copy_dst_dma,
+					   req.len, req.pattern, &resp);
+	} else {
+		ret = virtio_custom_do_dma(ctx->custom, req.opcode,
+					   0, ctx->copy_dst_dma,
+					   req.len, req.pattern, &resp);
+	}
+
+	if (ret == 0 && copy_to_user((void __user *)(uintptr_t)req.dst_uptr,
+				     ctx->copy_dst, req.len)) {
+		mutex_unlock(&ctx->copy_lock);
+		return -EFAULT;
+	}
+	mutex_unlock(&ctx->copy_lock);
+
+	req.status = resp.status;
+	req.transferred = resp.transferred;
+	if (copy_to_user((void __user *)arg, &req, sizeof(req)))
+		return -EFAULT;
+
+	return ret;
+}
+
+/*
+ * Handle VIRTIO_CUSTOM_IOC_DMA (zero-copy mmap) and VIRTIO_CUSTOM_IOC_DMA_COPY
+ * (copy_from_user / copy_to_user comparison path).
  */
 static long virtio_custom_chrdev_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
@@ -134,6 +259,9 @@ static long virtio_custom_chrdev_ioctl(struct file *filp, unsigned int cmd, unsi
 	dma_addr_t dma_base, src_dma = 0, dst_dma = 0;
 	size_t buf_size;
 	int ret;
+
+	if (cmd == VIRTIO_CUSTOM_IOC_DMA_COPY)
+		return virtio_custom_chrdev_ioctl_copy(ctx, arg);
 
 	if (cmd != VIRTIO_CUSTOM_IOC_DMA)
 		return -ENOTTY;
